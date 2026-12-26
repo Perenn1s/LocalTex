@@ -30,6 +30,7 @@ try:
     from tkinter import filedialog, font as tkfont, ttk
     from PIL import Image, ImageDraw, ImageTk
     import core
+    import editing
 except ImportError as e:
     fatal(f"运行环境缺少组件：{e.name or e}\n\n当前使用的 Python：\n{sys.executable}\n\n"
           "需要带有 Tkinter、Pillow 和 pypdfium2 的 Python。请检查 Codex 自带的运行环境是否完整。")
@@ -519,22 +520,47 @@ class App:
         self.error_box.bind("<Configure>", lambda e: self.error_box.configure(wraplength=max(100, e.width - 24)))
         self.find_bar = tk.Frame(left, bg=BAR)
         self.find_text = tk.Entry(self.find_bar, font=ui, relief="solid", bd=1)
+        self.replace_row = tk.Frame(self.find_bar, bg=BAR)  # 第二行，按 Ctrl+H 才出现
+        self.replace_text = tk.Entry(self.replace_row, font=ui, relief="solid", bd=1)
+        self.replace_text.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=(0, 4))
+        self.button(self.replace_row, "替换", self.replace_one).pack(side="left", pady=(0, 4))
+        self.button(self.replace_row, "全部替换", self.replace_all).pack(side="left", padx=(0, 4), pady=(0, 4))
         self.find_text.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=4)
         self.find_count = tk.Label(self.find_bar, bg=BAR, fg=MUTED, font=ui)
         self.find_count.pack(side="left", padx=4)
+        self.find_case = False  # 是否区分大小写
+        self.case_button = self.button(self.find_bar, "Aa", lambda: self.set_case(not self.find_case))
+        self.case_button.pack(side="left")
+        self.case_button.bind("<Enter>", lambda e: self.show_tip("区分大小写", e.x_root, e.y_root), add="+")
+        self.case_button.bind("<Leave>", lambda e: self.hide_tip(), add="+")
         self.button(self.find_bar, "上一个", lambda: self.find_next(-1)).pack(side="left")
         self.button(self.find_bar, "下一个", lambda: self.find_next(1)).pack(side="left")
         self.button(self.find_bar, "✕", self.hide_find).pack(side="left", padx=(0, 4))
         self.find_text.bind("<KeyRelease>", self.on_find_key)
         self.find_text.bind("<Return>", lambda e: self.find_next(1))
         self.find_text.bind("<Shift-Return>", lambda e: self.find_next(-1))
-        self.find_text.bind("<Escape>", lambda e: self.hide_find())
+        self.replace_text.bind("<Return>", lambda e: self.replace_one())
+        self.goto_bar = tk.Frame(left, bg=BAR)
+        tk.Label(self.goto_bar, text="跳到第", bg=BAR, fg=INK, font=ui).pack(side="left", padx=(8, 4), pady=4)
+        self.goto_text = tk.Entry(self.goto_bar, font=ui, relief="solid", bd=1, width=7, justify="right")
+        self.goto_text.pack(side="left")
+        self.goto_count = tk.Label(self.goto_bar, bg=BAR, fg=MUTED, font=ui)
+        self.goto_count.pack(side="left", padx=4)
+        self.button(self.goto_bar, "✕", self.hide_goto).pack(side="right", padx=(0, 4))
+        self.goto_text.bind("<Return>", lambda e: self.goto_line())
+        for box, hide in ((self.find_text, self.hide_find), (self.replace_text, self.hide_find), (self.goto_text, self.hide_goto)):
+            box.bind("<Escape>", lambda e, hide=hide: hide())
+            for seq, way in (("<Control-BackSpace>", -1), ("<Control-Delete>", 1)):
+                box.bind(seq, lambda e, way=way: self.delete_word_in(e.widget, way))
+            self.shortcuts(box)
         self.found, self.found_at = [], -1
 
         self.body = body = tk.Frame(left, bg="white")
         body.pack(fill="both", expand=True)
         self.gutter = tk.Canvas(body, bg="#fafaf8", highlightthickness=0, width=self.px(44))
         self.gutter.pack(side="left", fill="y")
+        self.gutter.bind("<Button-1>", lambda e: self.on_gutter(e, True))
+        self.gutter.bind("<B1-Motion>", lambda e: self.on_gutter(e, False))
         self.scroll = tk.Scrollbar(body, orient="vertical", command=lambda *a: self.text.yview(*a))
         self.scroll.pack(side="right", fill="y")
         self.menu = tk.Menu(root, tearoff=0, font=ui)
@@ -544,6 +570,8 @@ class App:
                 self.menu.add_separator()
             else:
                 self.menu.add_command(label=label, command=act if callable(act) else lambda a=act: self.text.event_generate(a))
+        self.text = None
+        self.typing = editing.Typing(self)
         self.text = self.new_text()
         self.show_text(self.text)
         self.shortcuts(root)
@@ -565,7 +593,6 @@ class App:
         t.tag_raise("sel")
         t.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
         t.bind("<<Modified>>", self.on_modified)
-        t.bind("<KeyPress>", self.on_key)
         t.bind("<ButtonRelease-1>", lambda e: self.show_where())
         t.bind("<KeyRelease>", lambda e: self.show_where())
         t.bind("<Control-Button-1>", self.on_ctrl_click)
@@ -581,10 +608,12 @@ class App:
             t.bind(seq, lambda e: self.undo("edit_redo"))
         for seq in ("<Control-z>", "<Control-Z>"):
             t.bind(seq, lambda e: self.undo("edit_undo"))
+        self.typing.attach(t)
         return t
 
     def show_text(self, t):
         """把编辑区换成 t。"""
+        self.typing.reset()
         old, self.text = self.text, t
         if old is not t:
             old.pack_forget()
@@ -595,7 +624,8 @@ class App:
         t.pack(side="left", fill="both", expand=True)
 
     def shortcuts(self, w):
-        for key, act in (("s", self.save_now), ("f", self.show_find), ("o", self.choose), ("j", self.source_to_pdf)):
+        for key, act in (("s", self.save_now), ("f", self.show_find), ("o", self.choose), ("j", self.source_to_pdf),
+                         ("h", self.show_replace), ("g", self.show_goto)):
             for k in (key, key.upper()):
                 w.bind(f"<Control-{k}>", lambda e, act=act: (act(), "break")[1])
         w.bind("<F3>", lambda e: self.find_next(1))
@@ -1250,6 +1280,7 @@ class App:
         self.save_soon()
         self.show_state()
         self.tidy_soon()
+        self.typing.look_soon()
         self.outline_soon()
         if self.compile_timer:
             self.root.after_cancel(self.compile_timer)
@@ -1276,11 +1307,12 @@ class App:
         if int(g["width"]) != width:
             g.configure(width=width)
         numbers = [(info[1] + info[4], n) for n in range(first, last + 1) if (info := t.dlineinfo(f"{n}.0"))]
-        if (numbers, width) != self.numbers:
-            self.numbers = numbers, width
+        here = int(t.index("insert").split(".")[0])
+        if (numbers, width, here) != self.numbers:
+            self.numbers = numbers, width, here
             g.delete("all")
             for y, n in numbers:
-                g.create_text(width - self.px(6), y, text=str(n), anchor="se", fill="#a3a7ad", font=self.fonts["small"][0])
+                g.create_text(width - self.px(6), y, text=str(n), anchor="se", fill=INK if n == here else "#a3a7ad", font=self.fonts["small"][0])
         # 着色会让编辑框重算行高，又触发一次滚动回调，所以着过色的行（done）不再重复处理，否则会来回好几轮
         for n in range(first, last + 1):
             if "done" in t.tag_names(f"{n}.0"):
@@ -1290,11 +1322,24 @@ class App:
             for m in _SYNTAX.finditer(t.get(f"{n}.0", f"{n}.end")):
                 t.tag_add(m.lastgroup, f"{n}.0+{m.start()}c", f"{n}.0+{m.end()}c")
             t.tag_add("done", f"{n}.0", f"{n}.end")
+        self.typing.follow()
         self.mark_section()
+
+    def on_gutter(self, e, first):
+        """点行号选中整行，按住拖动选中多行。"""
+        t = self.text
+        line = int(t.index(f"@0,{e.y}").split(".")[0])
+        if first:
+            self.gutter_from = line
+        a, b = sorted((self.gutter_from, line))
+        self.typing.select(f"{a}.0", f"{b + 1}.0", f"{line}.0")
+        t.focus_set()
+        self.show_where()
 
     def show_where(self):
         line, col = self.text.index("insert").split(".")
         self.where.configure(text=f"第 {line} 行")
+        self.typing.look_soon()
         self.mark_section()
 
     # ---- 编译与预览状态
@@ -1529,6 +1574,7 @@ class App:
     # ---- 查找
 
     def show_find(self):
+        self.goto_bar.pack_forget()
         self.find_bar.pack(side="top", fill="x", before=self.body)
         if self.text.tag_ranges("sel"):
             chosen = self.text.get("sel.first", "sel.last")
@@ -1539,14 +1585,87 @@ class App:
         self.find_text.select_range(0, "end")
         self.find_all()
 
+    def show_replace(self):
+        """查找框下面多出一行替换。替换时大小写要紧（\\phi 和 \\Phi 不同），所以自动区分大小写。"""
+        self.replace_row.pack(side="bottom", fill="x", before=self.find_text)
+        self.set_case(True)
+        self.show_find()
+
+    def set_case(self, on):
+        self.find_case = on
+        self.case_button.configure(bg="#cfdcec" if on else BAR)
+        if self.find_bar.winfo_ismapped():
+            self.find_all()
+
+    def replace_one(self):
+        """替换当前这一处，跳到下一处。"""
+        if (self.find_text.get(), self.content()) != self.found_for or self.found_at < 0:
+            self.find_all()
+        elif str(self.text["state"]) != "disabled":
+            a, b = (self.text.index(i) for i in self.found[self.found_at])
+            with self.typing.step() as t:
+                t.delete(a, b)
+                t.insert(a, self.replace_text.get(), "")
+                t.mark_set("insert", f"{a}+{editing.Typing.width(self.replace_text.get())}c")
+            self.find_all()
+        return "break"
+
+    def replace_all(self):
+        if (self.find_text.get(), self.content()) != self.found_for:
+            self.find_all(move=False)
+        count = len(self.found)
+        if count and str(self.text["state"]) != "disabled":
+            new = self.replace_text.get()
+            with self.typing.step() as t:
+                for a, b in reversed(self.found):
+                    a, b = t.index(a), t.index(b)
+                    t.delete(a, b)
+                    t.insert(a, new, "")
+            self.find_all(move=False)
+            self.show_where()
+            self.say(f"已替换 {count} 处，按 Ctrl+Z 可以一次全部撤销。")
+
+    @staticmethod
+    def delete_word_in(box, way):
+        """查找框等单行输入框里的 Ctrl+退格、Ctrl+Delete。"""
+        if box.selection_present():
+            box.delete("sel.first", "sel.last")
+        else:
+            s, at = box.get(), box.index("insert")
+            box.delete(*((editing.before_word(s, at), at) if way < 0 else (at, editing.after_word(s, at, True))))
+        return "break"
+
+    def show_goto(self):
+        self.hide_find()
+        self.goto_bar.pack(side="top", fill="x", before=self.body)
+        self.goto_count.configure(text=f"行，共 {self.text.index('end-1c').split('.')[0]} 行")
+        self.goto_text.delete(0, "end")
+        self.goto_text.focus_set()
+
+    def hide_goto(self):
+        self.goto_bar.pack_forget()
+        self.text.focus_set()
+
+    def goto_line(self):
+        said = self.goto_text.get().strip()
+        self.hide_goto()
+        if said.isdecimal():
+            line = min(max(1, int(said)), int(self.text.index("end-1c").split(".")[0]))
+            self.typing.go(f"{line}.0")
+            self.see_middle(line)
+            self.show_where()
+        return "break"
+
     def hide_find(self):
         self.find_bar.pack_forget()
+        self.replace_row.pack_forget()
+        self.set_case(False)
         self.text.tag_remove("find", "1.0", "end")
         self.text.tag_remove("findcur", "1.0", "end")
         self.text.focus_set()
 
     def on_find_key(self, e):
-        if e.keysym not in ("Return", "Escape", "Shift_L", "Shift_R", "F3"):
+        if (self.find_text.get(), self.content()) != self.found_for and e.keysym not in ("Return", "Escape"):
             self.find_all()
 
     def find_all(self, move=True):
@@ -1555,10 +1674,10 @@ class App:
         t.tag_remove("findcur", "1.0", "end")
         self.found, self.found_for = [], (q, self.content())
         if q:
-            pattern = re.compile(re.escape(q), re.I)
+            pattern = re.compile(re.escape(q), 0 if self.find_case else re.I)
             for n, s in enumerate(self.found_for[1].split("\n"), 1):
                 for m in pattern.finditer(s):
-                    self.found.append((f"{n}.0+{m.start()}c", f"{n}.0+{m.end()}c"))
+                    self.found.append(tuple(f"{n}.{editing.Typing.width(s[:k])}" for k in m.span()))
             for a, b in self.found:
                 t.tag_add("find", a, b)
         self.found_at = -1
@@ -1651,6 +1770,7 @@ class App:
     def put(self, new_text):
         """把编辑器内容换成 new_text。只动有差异的地方，光标和滚动位置自然保持；整体算撤销里的一步。"""
         t = self.text
+        self.typing.close()
         old, new = self.content().split("\n"), new_text.split("\n")
         ops = [o for o in core.opcodes(old, new) if o[0] != "equal"]
         if not ops:
